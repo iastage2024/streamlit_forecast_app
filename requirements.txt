@@ -1,0 +1,7 @@
+streamlit
+pandas
+matplotlib
+statsmodels
+openpyxl
+xlrd
+numpy==1.26.4
