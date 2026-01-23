@@ -1,6 +1,10 @@
+
+# app.py
 import streamlit as st
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
+
 from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import adfuller
 from statsmodels.tsa.arima.model import ARIMA
@@ -213,6 +217,31 @@ def adf_test(series: pd.Series) -> str:
     except Exception as e:
         return f"⚠️ Échec du test ADF : {e}"
 
+def infer_and_set_freq(ts: pd.Series) -> pd.Series:
+    """
+    Tente d'inférer et de fixer la fréquence pour éviter les erreurs de prévision (index sans freq).
+    """
+    if not isinstance(ts.index, pd.DatetimeIndex):
+        return ts
+    inferred = pd.infer_freq(ts.index)
+    if inferred is not None:
+        try:
+            return ts.asfreq(inferred)
+        except Exception:
+            return ts
+    # Fallback : si espacements réguliers, force la freq via date_range
+    diffs = np.diff(ts.index.view('int64'))
+    if len(diffs) > 0 and np.all(diffs == diffs[0]):
+        step_ns = diffs[0]
+        try:
+            new_index = pd.date_range(start=ts.index[0], periods=len(ts), freq=pd.to_timedelta(step_ns, unit='ns'))
+            ts2 = ts.copy()
+            ts2.index = new_index
+            return ts2
+        except Exception:
+            return ts
+    return ts
+
 # ---------------------------------------------------------
 # SIDEBAR
 # ---------------------------------------------------------
@@ -246,6 +275,7 @@ if uploaded_file:
     df = df.sort_values(by=date_col)
     ts = df.set_index(date_col)[value_col]
     ts_clean = ts.dropna()
+    ts_clean = infer_and_set_freq(ts_clean)
 
 # ---------------------------------------------------------
 # PAGE PRINCIPALE
@@ -263,7 +293,8 @@ if not uploaded_file:
     st.info("Commencez par importer un fichier dans la barre latérale.")
     st.stop()
 
-tabs = st.tabs(["📊 Aperçu", "🔧 Décomposition STL", "📉 ACF / PACF", "🤖 Prévision"])
+# Onglets
+tabs = st.tabs(["📊 Aperçu", "🔧 Décomposition STL", "📉 ACF / PACF", "📈 Stationnarité", "🤖 Prévision"])
 
 # ---------------------------------------------------------
 # ONGLET 1 : APERÇU
@@ -279,6 +310,7 @@ with tabs[0]:
     fig0, ax0 = plt.subplots(figsize=(11, 4))
     ax0.plot(ts.index, ts.values, color="#0D47A1")
     ax0.grid(True, alpha=0.3)
+    ax0.set_title("Série originale")
     st.pyplot(fig0)
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -333,9 +365,58 @@ with tabs[2]:
     st.markdown('</div>', unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# ONGLET 4 : PRÉVISION
+# ONGLET 4 : STATIONNARITÉ
 # ---------------------------------------------------------
 with tabs[3]:
+    st.markdown('<div class="card">', unsafe_allow_html=True)
+    st.subheader("📈 Analyse de stationnarité")
+
+    st.write("Une série temporelle doit être stationnaire pour appliquer correctement les modèles ARIMA / SARIMA.")
+
+    # Série originale
+    st.markdown("### 🔹 Série originale")
+    fig_s, ax_s = plt.subplots(figsize=(11, 4))
+    ax_s.plot(ts.index, ts.values, color="#0D47A1")
+    ax_s.grid(True, alpha=0.3)
+    st.pyplot(fig_s)
+
+    # Test ADF sur la série originale
+    st.markdown("### 🔹 Test Dickey-Fuller Augmenté (ADF) — Série originale")
+    st.markdown(adf_test(ts_clean), unsafe_allow_html=True)
+
+    # Série différenciée
+    st.markdown("### 🔹 Série différenciée (1ère différence)")
+    ts_diff = ts_clean.diff().dropna()
+    fig_d, ax_d = plt.subplots(figsize=(11, 4))
+    ax_d.plot(ts_diff.index, ts_diff.values, color="#FB8C00")
+    ax_d.grid(True, alpha=0.3)
+    st.pyplot(fig_d)
+
+    # Test ADF sur la série différenciée
+    st.markdown("### 🔹 Test ADF — Série différenciée")
+    st.markdown(adf_test(ts_diff), unsafe_allow_html=True)
+
+    # Interprétation automatique
+    st.markdown("### 🔍 Interprétation automatique")
+
+    try:
+        result = adfuller(ts_clean.dropna())
+        pval = result[1]
+
+        if pval < 0.05:
+            st.success("✔ La série originale est stationnaire. Vous pouvez utiliser ARIMA sans différenciation.")
+        else:
+            st.warning("❌ La série originale n'est pas stationnaire. Une différenciation est recommandée (d = 1).")
+
+    except Exception as e:
+        st.error(f"Erreur lors du test ADF : {e}")
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
+# ---------------------------------------------------------
+# ONGLET 5 : PRÉVISION
+# ---------------------------------------------------------
+with tabs[4]:
     st.markdown('<div class="card">', unsafe_allow_html=True)
     st.subheader("🤖 Modélisation & Prévision")
 
@@ -350,7 +431,8 @@ with tabs[3]:
             d = st.number_input("**:orange[d]**", min_value=0, value=1)
         with c3:
             q = st.number_input("**:orange[q]**", min_value=0, value=1)
-
+        P = D = Q = 0
+        m = 0
     else:
         c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
         with c1:
@@ -370,40 +452,141 @@ with tabs[3]:
 
     horizon = st.number_input("Horizon de prévision (pas en avant)", min_value=1, value=12)
 
+    # Évaluation optionnelle
+    with st.expander("🧪 Évaluation hors-échantillon (optionnel)"):
+        test_steps = st.number_input("Taille du jeu de test (nombre de pas en fin de série)", min_value=0, value=0)
+        st.caption("Si > 0, le modèle est entraîné sur l'historique hors les derniers pas, puis évalué sur ces derniers.")
+
     if st.button("Entraîner & Prévoir"):
         try:
-            if model_choice == "ARIMA":
-                model = ARIMA(ts_clean, order=(p, d, q))
+            # Préparation train/test si demandé
+            if test_steps > 0 and test_steps < len(ts_clean) - 10:
+                train = ts_clean.iloc[:-test_steps]
+                test = ts_clean.iloc[-test_steps:]
             else:
-                model = SARIMAX(ts_clean, order=(p, d, q), seasonal_order=(P, D, Q, m))
+                train = ts_clean
+                test = None
 
-            fitted = model.fit()
-            forecast = fitted.forecast(steps=horizon)
+            # (Re)fixer la fréquence sur le jeu d'entraînement
+            train = infer_and_set_freq(train)
 
+            # Sélection du modèle
+            if model_choice == "ARIMA":
+                model = ARIMA(train, order=(p, d, q))
+            else:
+                model = SARIMAX(
+                    train,
+                    order=(p, d, q),
+                    seasonal_order=(P, D, Q, m),
+                    enforce_stationarity=False,
+                    enforce_invertibility=False
+                )
+
+            with st.spinner("Entraînement du modèle en cours..."):
+                results = model.fit()
+
+            # Résumé & critères
+            aic, bic = results.aic, results.bic
+            with st.expander("📄 Résumé du modèle"):
+                st.text(results.summary())
+            st.info(f"Critères du modèle — AIC: **{aic:.2f}** | BIC: **{bic:.2f}**")
+
+            # Évaluation si test > 0
+            if test is not None and len(test) > 0:
+                pred_test = results.get_forecast(steps=len(test))
+                yhat_test = pred_test.predicted_mean
+                y_true = test
+
+                # Ajuste index si besoin
+                if not isinstance(yhat_test.index, type(y_true.index)) or len(yhat_test) != len(y_true):
+                    # Si besoin, recrée un index à partir du dernier point 'train'
+                    freq = train.index.freq or pd.infer_freq(train.index)
+                    if isinstance(train.index, pd.DatetimeIndex) and freq is not None:
+                        yhat_test.index = pd.date_range(start=train.index[-1], periods=len(test)+1, freq=freq)[1:]
+                    else:
+                        yhat_test.index = y_true.index
+
+                mae = np.mean(np.abs(y_true.values - yhat_test.values))
+                rmse = np.sqrt(np.mean((y_true.values - yhat_test.values) ** 2))
+                mape = np.mean(np.abs((y_true.values - yhat_test.values) / np.maximum(np.abs(y_true.values), 1e-9))) * 100
+
+                st.success(f"🧪 Évaluation (sur {len(test)} pas) — MAE: **{mae:.4f}**, RMSE: **{rmse:.4f}**, MAPE: **{mape:.2f}%**")
+
+                # Graphe comparaison test
+                st.markdown('<div class="plot-card">', unsafe_allow_html=True)
+                st.subheader("📊 Prédiction vs Réel (jeu de test)")
+                fig_t, ax_t = plt.subplots(figsize=(11, 4))
+                ax_t.plot(train.index, train.values, label="Entraînement", color="#90CAF9")
+                ax_t.plot(y_true.index, y_true.values, label="Réel (test)", color="#2E7D32")
+                ax_t.plot(yhat_test.index, yhat_test.values, label="Prédiction (test)", color="#F4511E")
+                ci_t = pred_test.conf_int()
+                ci_lower_t = ci_t.iloc[:, 0]
+                ci_upper_t = ci_t.iloc[:, 1]
+                ax_t.fill_between(yhat_test.index, ci_lower_t.values, ci_upper_t.values, color="#F4511E", alpha=0.2, label="IC 95% (test)")
+                ax_t.grid(True, alpha=0.3)
+                ax_t.legend()
+                st.pyplot(fig_t)
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            # Prévision future (horizon)
+            pred = results.get_forecast(steps=horizon)
+            fc_series = pred.predicted_mean
+            ci = pred.conf_int()
+
+            # Index de prévision robuste
+            if not isinstance(fc_series.index, pd.DatetimeIndex) and isinstance(train.index, pd.DatetimeIndex):
+                freq = train.index.freq or pd.infer_freq(train.index)
+                if freq is not None:
+                    new_index = pd.date_range(start=train.index[-1], periods=horizon+1, freq=freq)[1:]
+                    fc_series.index = new_index
+                    ci.index = new_index
+
+            ci_lower = ci.iloc[:, 0]
+            ci_upper = ci.iloc[:, 1]
+
+            # Graphe final (historique + prévision)
             st.markdown('<div class="plot-card">', unsafe_allow_html=True)
-            st.subheader("📈 Résultat de la prévision")
-            fig2, ax2 = plt.subplots(figsize=(11, 5))
-            ax2.plot(ts.index, ts.values, label="Observé", color="#0D47A1")
-            ax2.plot(forecast.index, forecast.values, label="Prévision", color="#FB8C00")
-            ax2.legend()
-            ax2.grid(True, alpha=0.3)
-            st.pyplot(fig2)
+            st.subheader("🔮 Prévision (avec intervalles de confiance)")
+            fig_f, ax_f = plt.subplots(figsize=(12, 5))
+            ax_f.plot(ts_clean.index, ts_clean.values, label="Historique", color="#0D47A1")
+            ax_f.plot(fc_series.index, fc_series.values, label="Prévision", color="#FB8C00")
+            ax_f.fill_between(fc_series.index, ci_lower.values, ci_upper.values, color="#FB8C00", alpha=0.2, label="IC 95%")
+            ax_f.grid(True, alpha=0.3)
+            ax_f.legend()
+            st.pyplot(fig_f)
             st.markdown('</div>', unsafe_allow_html=True)
 
-            compare_df = pd.concat([
-                ts.tail(min(horizon, len(ts))).rename("Observé"),
-                forecast.rename("Prévision")
-            ], axis=1)
+            # Résidus
+            resid = results.resid
+            st.markdown('<div class="plot-card">', unsafe_allow_html=True)
+            st.subheader("🩺 Diagnostic des résidus")
+            fig_r, ax_r = plt.subplots(1, 2, figsize=(12, 4))
+            ax_r[0].plot(resid.index, resid.values, color="#6D4C41")
+            ax_r[0].axhline(0, color="black", linewidth=1)
+            ax_r[0].set_title("Résidus dans le temps")
+            ax_r[0].grid(True, alpha=0.3)
 
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.subheader("📋 Observé vs Prévision")
-            st.dataframe(compare_df, use_container_width=True)
+            plot_acf(resid.dropna(), ax=ax_r[1], lags=40)
+            ax_r[1].set_title("ACF des résidus")
+            st.pyplot(fig_r)
             st.markdown('</div>', unsafe_allow_html=True)
 
-            with st.expander("Résumé du modèle"):
-                st.text(fitted.summary())
+            # Export CSV
+            forecast_df = pd.DataFrame({
+                "date": fc_series.index if isinstance(fc_series.index, pd.DatetimeIndex) else np.arange(1, horizon+1),
+                "yhat": fc_series.values,
+                "yhat_lower": ci_lower.values,
+                "yhat_upper": ci_upper.values
+            })
+            csv = forecast_df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="⬇️ Télécharger la prévision (CSV)",
+                data=csv,
+                file_name="prevision_arima_sarima.csv",
+                mime="text/csv"
+            )
 
         except Exception as e:
-            st.error(f"Erreur lors de l’ajustement du modèle ou de la prévision : {e}")
+            st.error(f"❌ Échec de l'entraînement ou de la prévision : {e}")
 
     st.markdown('</div>', unsafe_allow_html=True)
